@@ -1,7 +1,8 @@
 # US-02 — Enqueue job vào queue có sức chứa
 
-> Trạng thái: **spec sẵn sàng, chưa bắt đầu**. Decision gate (§7) phải chốt trước khi `test-engineer` viết test.
+> Trạng thái: ✅ **Accepted — 2026-12-11**. 13 test riêng cho US-2 (tổng 21 test của crate) pass; `cargo clippy --all-targets` và `cargo fmt --check` sạch. Review độc lập (`code-reviewer`): **0 blocking issue**, 6 finding đều mức **Low**. Quyết định kiến trúc: **D9, D10, D11** trong `docs/DECISIONS.md`.
 > Phụ thuộc: US-1 (accepted). Chặn: US-3 (dequeue cần `Queue` tồn tại).
+> Nợ kỹ thuật còn lại của US-2: F1b (doc `# Errors` cho `enqueue` — người học viết), F4 (đổi `capacity` → `max_jobs`, deferred sang US-3), F5 (dòng trống giữa method — nit).
 
 ---
 
@@ -76,6 +77,8 @@ Invariant: **`jobs.len() <= capacity`**.
 
 Giữ trong `src/lib.rs` (ước tính ~200 dòng sau US-2). Tách `src/job.rs` + `src/queue.rs` khi `lib.rs` > ~250 dòng hoặc khi vào US-5 — không tách sớm.
 
+> **Kết quả thực tế [C]:** `src/lib.rs` = **565 dòng** (production 75 + test 489) — ước tính ~200 dòng **sai gần 3 lần**, vì phần lớn độ dài đến từ test behavior-level. Ngưỡng ~250 dòng của QG-4 do đó **đã bị vượt**; tách module được đề xuất làm bước đầu của US-3.
+
 ---
 
 ## 3. Khái niệm Rust xuất hiện lần đầu
@@ -142,11 +145,13 @@ impl Queue {
 
 Áp dụng §5 của `BACKLOG.md`, cộng thêm đặc thù US-2:
 
-- [ ] Cả AC1–AC8 có test tương ứng (hoặc có lý do bằng lời vì sao không test được).
+- [x] Cả AC1–AC8 có test tương ứng (hoặc có lý do bằng lời vì sao không test được). — *AC1–AC8 đều có test; riêng "identity" của job bị chặn bởi giới hạn quan sát, đã ghi rõ ngay trong test (xem risk R7).*
 - [ ] Trả lời được: **vì sao `enqueue` cần `&mut self`** mà ba accessor chỉ cần `&self`?
 - [ ] Trả lời được: **vì sao `QueueError` là enum, không phải `String`?**
 - [ ] Trả lời được: invariant `len <= capacity` được giữ ở **đúng một chỗ** nào, và điều gì sẽ phá nó nếu field `jobs` là `pub`?
-- [ ] Không thêm `iter()`, `peek()`, `dequeue()` — chưa tới lượt (xem §6).
+- [x] Không thêm `iter()`, `peek()`, `dequeue()` — chưa tới lượt (xem §6).
+
+> Ba mục còn `[ ]` là các câu hỏi **hiểu biết**, không phải tiêu chí kỹ thuật: code và test đã chứng minh hành vi, nhưng **lời giải thích của người học chưa được ghi lại ở đâu cả** **[A]** — reviewer đã đặt câu hỏi nhưng chưa có câu trả lời (P3 trong `PROJECT_STATE.md`). Đừng đánh dấu `[x]` cho tới khi người học trả lời.
 
 ---
 
@@ -160,10 +165,19 @@ impl Queue {
 
 Test sẽ **đóng băng** chữ ký, nên 3 điểm sau phải chốt trước:
 
-| # | Câu hỏi | Lựa chọn | Đề xuất |
-|---|---|---|---|
-| DG-1 | Khi queue đầy, job có được trả về không? | **E1** (drop) / **E2** (trả về trong error) / **E3** (clone) | **E2** |
-| DG-2 | `capacity = 0` có hợp lệ? | Cho phép (queue từ chối mọi job) / Từ chối qua `Result` / `NonZeroUsize` | **Cho phép**, đơn giản và test được (AC4). `NonZeroUsize` là "make illegal states unrepresentable" áp dụng đúng chỗ — nhưng nó đổi chữ ký `new` thành `Result`, để dành khi có lý do thực tế |
-| DG-3 | Accessor nào thuộc US-2? | `len` + `is_empty` + `capacity` / chỉ `len` / thêm `iter` | **Ba cái đầu**; `iter()` chưa cần |
+### ĐÃ CHỐT — 2026-12-11
 
-Sau khi chốt: cập nhật bảng này, ghi quyết định vào `DECISIONS.md` (D9, D10, …), rồi mới giao `test-engineer`.
+| # | Câu hỏi | **Quyết định** | Lý do |
+|---|---|---|---|
+| DG-1 | Queue đầy thì `job` xử lý thế nào? | **E2** — `QueueError::Full { rejected: Job }`, job được trả về cho caller | Vế thứ hai của story là "không mất job trong im lặng"; E1 (drop) làm câu đó sai ngay ở tầng API. Tiền lệ std: `mpsc::SendError<T>` cũng mang value về. Ghi là **D9** |
+| DG-2 | `capacity = 0` có hợp lệ? | **Có** — queue từ chối mọi job, không panic | Đơn giản, test được (AC4). `NonZeroUsize` là "make illegal states unrepresentable" đúng chỗ nhưng buộc `new` trả `Result` — chưa có lý do thực tế. Ghi là **D10** |
+| DG-3 | Accessor nào thuộc US-2? | `len()`, `is_empty()`, `capacity()`. **Không** `iter()`/`peek()` | `iter()` chỉ để test dễ hơn — đó là scope creep. Ghi là **D11** |
+
+### Hệ quả bắt buộc của E2 (phải nhớ khi implement)
+
+1. `QueueError` **không** derive `PartialEq` được, vì `Job` cố ý không `PartialEq` (D6). Test phải dùng `matches!`, không `assert_eq!` trên error.
+2. `Queue` cần `#[derive(Debug)]`; `QueueError` cần `#[derive(Debug)]` (để `{:?}` được trong message). `Job` đã có `Debug` từ P1.
+3. AC7 trở thành test được: `let Err(QueueError::Full { rejected }) = ...` rồi kiểm tra `rejected.name()` — chứng minh job về nguyên vẹn, không bị drop.
+4. `enqueue` phải **move** `job` vào `Err(...)`; nhánh `Ok` thì `push_back(job)`. Chỉ một trong hai nhánh giữ `job` — nếu compiler báo "use of moved value", đó là bạn đang dùng `job` ở cả hai nhánh.
+
+**Trạng thái (cập nhật 2026-12-11):** đã chốt cả 3 gate và implement xong; US-2 **accepted**. Chữ ký cuối cùng đúng như §2.1 với `QueueError::Full { rejected: Job }` (E2), không phát sinh accessor nào ngoài `len`/`is_empty`/`capacity`. Nợ còn lại: F1b, F4 (deferred), F5 — xem header.

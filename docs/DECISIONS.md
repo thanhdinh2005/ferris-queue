@@ -222,6 +222,97 @@ Quy tắc duy trì:
 - ⚠️ Bộ test là **proposal**, không phải specification bất khả xâm phạm (`AGENTS.md` §5.3 Test Ownership). Người học phải hiểu mỗi test kiểm gì và vì sao kỳ vọng đó đúng. Không được sửa test để implementation sai pass — nhưng có quyền thách thức test nếu assumption của test sai requirement.
 - ⚠️ Test 6 (`a_job_outlives_the_string_it_was_built_from`) là **hàng rào compile-time chống lại D2 alternative 3** (`&'a str` + lifetime). Nếu ai đó đổi sang `Job<'a>`, pattern `let job = { let owned_name = String::from(..); Job::new(&owned_name) };` **không compile** — `error[E0597]: 'owned_name' does not live long enough`. Điều này đã được **kiểm chứng thực nghiệm** tại checkpoint (probe riêng, không đụng vào source của crate), nên đây là bảo vệ thật chứ không phải bảo vệ tưởng tượng.
 
+**Evidence bổ sung (2026-12-11, US-2) [A]:** nguyên tắc "test có failure mode thật" đã được kiểm chứng bằng **mutation testing** trên bản copy của crate (không đụng source): mỗi mutant dưới đây đều **bị test giết**, tức bộ test thật sự có khả năng phát hiện sai lệch.
+
+| Mutant | Số test giết |
+|---|---|
+| `enqueue`: `len() >= capacity` → `len() > capacity` (off-by-one) | 6 |
+| `len()` trả `self.jobs.capacity()` thay vì `self.jobs.len()` | 5 |
+| Bỏ hẳn phần kiểm tra capacity | 6 |
+| `new()` bỏ qua tham số `capacity` | 6+ |
+| `impl Debug` viết tay, không in `jobs` | 1 (test mới của F3) |
+
+Hai mutant **sống có chủ đích**, và lý do chúng sống chính là nội dung của mục này:
+
+1. **Trả `Job::new(rejected.name())` (dựng lại) thay vì trả job gốc.** Sống, vì `Job` không có `id` nên "cùng giá trị" và "cùng instance" là **quan sát được y hệt nhau** từ ngoài. Đây không phải test yếu; đây là **chân trời quan sát** của API hiện tại (D1/D11, risk R7).
+2. **`push_front` thay `push_back`.** Sống, vì thứ tự FIFO **chưa quan sát được** khi chưa có `dequeue` (US-3). Test chỉ đếm, không đọc vị trí.
+
+**Bài học:** một mutant sống có thể là (a) test yếu, hoặc (b) **equivalent mutant** — code khác nhưng hành vi quan sát được giống hệt. Trường hợp "push trước rồi kiểm tra, nếu vượt thì `pop_back` undo" là loại (b): nghe như bug (vi phạm invariant tạm thời) nhưng với single-threaded, không panic, giá trị quan sát được trùng khớp với "kiểm tra trước". Test ràng buộc **behavior**, không ràng buộc **cấu trúc code** — đó là ranh giới đúng, không phải thiếu sót.
+
+---
+
+## D9 — Queue đầy thì **trả job về trong error** (E2)
+
+**Status:** Accepted · US-2
+
+**Decision:** `pub enum QueueError { Full { rejected: Job } }`. Khi `enqueue` từ chối, `Job` được move vào biến thể lỗi và trả về cho caller.
+
+**Context:** `enqueue(&mut self, job: Job)` nhận `job` **by move**. Khi queue đầy, hàm đã sở hữu job; nếu error không mang nó ra thì job bị **drop** ở cuối hàm. Vế thứ hai của story US-2 là "job không bị mất trong im lặng", nên đây không phải chi tiết kỹ thuật mà là một phần của yêu cầu.
+
+**Alternatives considered:**
+
+1. **E1 — `QueueError::Full { capacity: usize }` (error không mang job).** Loại. Job bị drop ngay trong nhánh `Err`; API **hợp pháp hoá** việc mất dữ liệu, và không có lỗi compile nào cảnh báo. Đổi lại E1 gọn hơn: `QueueError` derive được `PartialEq`/`Eq`/`Copy` vì chỉ chứa `usize`, test viết `assert_eq!` ngắn hơn.
+2. **E3 — `enqueue(&mut self, job: &Job)` + clone bên trong.** Loại. Trái D6: `Job` cố ý **không** `Clone` vì job có identity, clone job là tạo job thứ hai. Để E3 chạy được sẽ phải thêm `#[derive(Clone)]` **chỉ để lách borrow checker** — đúng kiểu quyết định derive theo phản xạ mà D6 ngăn.
+
+**Reasoning:** Hai lớp bảo vệ thay vì một. (a) *Type-level:* giá trị của `Job` chỉ có thể rời `enqueue` bằng cách nằm trong `Err`, nên "làm mất job" không diễn đạt được trong type system. (b) *Lint-level:* `Result` có `#[must_use]`, nên bỏ qua `Result` mà không `let _ =` là warning. Tiền lệ trong `std`: `mpsc::SendError<T>` cũng mang value về cho caller với đúng lý do này.
+
+**Consequences & trade-offs:**
+
+- ✅ Job không bao giờ bị mất im lặng; caller giữ được giá trị để retry hoặc log.
+- ⚠️ **`QueueError` không `PartialEq` được**, vì `Job` không `PartialEq` (D6) và derive lan theo payload. Test buộc phải dùng `matches!(&result, Err(QueueError::Full { .. }))` hoặc `match` — đây là hệ quả của D6, **không** phải lỗi của người implement. Muốn `assert_eq!` trên error sẽ phải làm `Job: PartialEq`, tức supersede D6.
+- ⚠️ Error enum giờ chứa **domain type**, không chỉ dữ liệu nguyên thuỷ. Hệ quả: `QueueError` không `Copy`, kích thước ~`size_of::<Job>()`, và mỗi lần trả lỗi là một lần move `String` — không cấp phát thêm, nhưng error không còn "rẻ".
+- ✅ Dùng **named field** `rejected` thay vì tuple variant: pattern `Full { .. }` trong test vẫn sống nếu sau này thêm field (ví dụ `capacity`) mà không phá call site.
+- ⚠️ `Debug` vẫn khả dụng (`Queue`, `QueueError`, `Job` đều `Debug`), nên message lỗi trong test đọc được — đây là điều US-2 cần, và là lý do P1 (thêm `Debug` cho `Job`) phải xong trước.
+
+---
+
+## D10 — `capacity == 0` là cấu hình hợp lệ
+
+**Status:** Accepted · US-2
+
+**Decision:** `Queue::new(0)` tạo queue **hợp lệ**; queue đó từ chối mọi `enqueue`, không panic, không special-case trong code. Khoá bằng test `zero_capacity_queue_rejects_every_enqueue_and_stays_empty` và `job_rejected_by_a_zero_capacity_queue_is_also_handed_back`.
+
+**Context:** Boundary `0` luôn là chỗ dễ sinh bug off-by-one, và cũng là chỗ hay bị "sửa" bằng cách cấm hẳn. Cần một quyết định tường minh thay vì để nó rơi ra từ implementation.
+
+**Alternatives considered:**
+
+1. **`new(capacity: NonZeroUsize) -> Self`.** Loại. "Make illegal states unrepresentable" áp dụng **đúng chỗ** về mặt lý thuyết, nhưng nó đổi chữ ký công khai và buộc caller xử lý `Option`/`Result` ở mọi chỗ khởi tạo — trong khi chưa có yêu cầu nào nói queue 0 chỗ là vô nghĩa.
+2. **`new(capacity: usize) -> Result<Self, QueueConfigError>`, reject `0`.** Loại cùng lý do, cộng thêm: biến một cấu hình **dùng được** (và tự đúng theo guard hiện tại) thành lỗi khởi tạo, tức thêm một error type chỉ để cấm một giá trị không gây hại.
+3. **`assert!(capacity > 0)` / panic.** Loại: panic cho một input mà caller hợp pháp có thể truyền; trái `AGENTS.md` §4.3 (phân biệt expected failure với programming error).
+
+**Reasoning:** Guard `self.len() >= self.capacity()` đã đúng với `0` **mà không cần một dòng code riêng** — `0 >= 0` là `true` nên mọi `enqueue` vào nhánh `Err`. Một cấu hình không cần nhánh đặc biệt thì không nên bị cấm: cấm nó là thêm code, thêm error type, và thêm một trạng thái mà test phải mô tả. Guard dùng `>=` chứ không dùng `len() + 1 > capacity` cũng có chủ đích: **không có phép cộng** nên không tồn tại lớp lỗi overflow ở `usize::MAX`.
+
+**Consequences & trade-offs:**
+
+- ✅ Không có special-case, không panic, không thêm error type. Invariant `len <= capacity` đúng ở biên `0`.
+- ✅ Code không có phép cộng trên `usize` ⇒ loại bỏ cả lớp bug overflow, kể cả khi `capacity == usize::MAX`.
+- ⚠️ Caller có thể vô tình tạo một queue "chết" (mọi `enqueue` trả `Err`, mọi job bị trả lại). Đây là **trách nhiệm của caller**, cùng loại với D4 (tên rỗng hợp lệ): storage/queue không áp policy, policy thuộc layer trên.
+- ⚠️ Nếu sau này có yêu cầu "queue phải nhận được ít nhất 1 job", quyết định này bị **supersede** bằng `NonZeroUsize` — và lúc đó phải sửa `new` + mọi call site. Ghi lại làm điểm mở có ý thức.
+
+---
+
+## D11 — Accessor của US-2 chỉ gồm `len`, `is_empty`, `capacity`
+
+**Status:** Accepted · US-2
+
+**Decision:** `Queue` công khai đúng 5 method ở US-2: `new`, `capacity`, `len`, `is_empty`, `enqueue`. **Không** `iter()`, `peek()`, `dequeue()`. Khoá bằng việc bộ test chỉ dùng 5 method đó (không test nào cần thêm accessor để quan sát).
+
+**Context:** Bộ test muốn kiểm "job nào đang nằm trong queue" sẽ rất tự nhiên khi thêm `iter()`. Nhưng API công khai là hợp đồng **vĩnh viễn hơn** test: thêm một accessor chỉ để test dễ viết là thêm bề mặt API cho một nhu cầu không tồn tại ngoài test.
+
+**Alternatives considered:**
+
+1. **Thêm `iter(&self) -> impl Iterator<Item = &Job>`.** Loại. (a) Scope creep: không AC nào của US-2 cần nó. (b) Nó khiến test có thể assert **nội dung và thứ tự** queue — tức test bám vào internal representation, đúng thứ D8 §"behavior-level" muốn tránh. (c) `impl Trait` trong return position và borrow của iterator là chủ đề của slice sau, không nên xuất hiện như một tiện ích test.
+2. **Thêm `peek(&self) -> Option<&Job>`.** Loại. `peek` chỉ có nghĩa cùng lúc với `dequeue` (US-3); thêm trước là đoán trước thiết kế của US-3.
+3. **Thêm `dequeue` ở US-2 "cho tiện".** Loại. Đó là toàn bộ nội dung US-3, và nó mở cửa thứ hai làm `len()` giảm — cần một lượt rà invariant riêng (§2.3 của spec).
+
+**Reasoning:** Observability phải đến từ API mà **domain** cần, không phải từ nhu cầu của test. `capacity()` là method chứ không phải field `pub` vì field `pub` cho phép gán `queue.capacity = ...` và phá invariant ở một cửa thứ hai; method chỉ đọc nên không thể phá gì.
+
+**Consequences & trade-offs:**
+
+- ✅ API nhỏ, không có accessor "chỉ để test"; test chỉ quan sát **số lượng**, nên đổi internal representation (`VecDeque` → `Vec`, thêm field, đổi tên field) **không phá test nào** — đây là điều kiện để F4 (rename `capacity` → `max_jobs`) là việc rẻ ở US-3.
+- ⚠️ **Giới hạn quan sát là gap thật, không phải bỏ sót:** bộ test chứng minh được *bao nhiêu* job trong queue và *job có được trả về nguyên vẹn giá trị*, nhưng **không** chứng minh được *đúng instance đó* đang nằm trong queue (xem risk R7 trong `PROJECT_STATE.md`).
+- ⚠️ Nhu cầu `iter()`/`Display` có thật sẽ xuất hiện ở **US-6** — lúc đó có consumer thật, và quyết định thêm sẽ có lý do khác hẳn "test dễ hơn".
+
 ---
 
 ## Bảng tra nhanh
@@ -236,5 +327,17 @@ Quy tắc duy trì:
 | D6 | `Job` không `Clone`/`PartialEq` | Accepted | D1 |
 | D7 | Ràng buộc tuần 1 | Accepted | toàn bộ |
 | D8 | Test là acceptance contract | Accepted | D2, D4 |
+| D9 | Queue đầy **trả job về** trong error (E2) | Accepted | D6 (⇒ không `PartialEq`), US-3 |
+| D10 | `capacity == 0` hợp lệ | Accepted | D4 (cùng triết lý "không áp policy"), D3 |
+| D11 | Accessor chỉ `len`/`is_empty`/`capacity` | Accepted | D8 (behavior-level), US-3, US-6 |
 
-**Open points cần giải ở slice 2:** định danh job (D1 + D6) và vị trí validation (D3).
+**Open points còn mở sau US-2:**
+
+| # | Điểm mở | Liên quan | Ai chốt / khi nào |
+|---|---|---|---|
+| 1 | **Định danh job** — bộ test US-2 không phân biệt được "job gốc" với "job dựng lại giống hệt" | D1, D6, D9, D11 | Người học — **nên xét lại trước US-3** |
+| 2 | Vị trí validation tên job | D3, D4 | Người học — chưa có yêu cầu |
+| 3 | Đổi tên field private `capacity` → `max_jobs` (footgun: trùng tên `VecDeque::capacity()`) | D11, review F4 | Người học — dự kiến US-3 |
+| 4 | Tách `src/job.rs` + `src/queue.rs` (ngưỡng ~250 dòng đã bị vượt: **565** dòng) | QG-4 | `lead` đề xuất, người học quyết |
+
+Điểm 1 **không** chặn US-2 (đã accepted) nhưng sẽ chặn giá trị của test US-3: `dequeue()` trả `Option<Job>` sẽ hỏi đúng câu hỏi "job nào" mà hiện chưa trả lời được.

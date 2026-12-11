@@ -22,6 +22,8 @@
 
 **Luật:** 1 US = 1 phiên = 1 commit. Không bắt đầu US mới khi US hiện tại chưa **Accepted**.
 
+> **Trạng thái tuân thủ (2026-12-11):** US-2 đã **Accepted** (review + test xanh) nhưng **chưa commit** — `HEAD` vẫn là slice 1. Đây là ngoại lệ đang mở (risk R6 trong `PROJECT_STATE.md`) và phải đóng **trước** khi mở US-3.
+
 ---
 
 ## 2. Milestone & User Story
@@ -30,9 +32,9 @@
 
 | US | Story (rút gọn) | Deliverable | Khái niệm mới | Trạng thái |
 |---|---|---|---|---|
-| **US-1** | Tạo job có tên, trạng thái ban đầu `Pending` | `Job`, `JobState` | value vs reference, move, enum vs `bool` flags | ✅ **Accepted** |
-| **US-2** | Đưa job vào queue có sức chứa; queue đầy thì **báo lỗi, không mất job** | `Queue`, `enqueue`, `QueueError` | `&mut self`, `Result`, custom error enum, invariant | ⬜ Spec sẵn sàng |
-| **US-3** | Lấy job ra theo **FIFO**; biết khi queue rỗng | `dequeue`, `len`, `is_empty` | `Option` vs `Result`, move khỏi collection | ⬜ Chưa có spec |
+| **US-1** | Tạo job có tên, trạng thái ban đầu `Pending` | `Job`, `JobState` | value vs reference, move, enum vs `bool` flags | ✅ **Accepted** (2026-12-11, 8 test) |
+| **US-2** | Đưa job vào queue có sức chứa; queue đầy thì **báo lỗi, không mất job** | `Queue`, `enqueue`, `QueueError` | `&mut self`, `Result`, custom error enum, invariant | ✅ **Accepted** (2026-12-11, 13 test; 0 blocking) |
+| **US-3** | Lấy job ra theo **FIFO**; biết khi queue rỗng | `dequeue`, `len`, `is_empty` | `Option` vs `Result`, move khỏi collection | ⬜ **Spec đang được soạn** |
 | **US-4** | Đánh dấu job **start / complete / fail**; từ chối chuyển trạng thái sai | `start`, `complete`, `fail`, `TransitionError` | state machine, `match` exhaustive, error taxonomy | ⬜ Chưa có spec |
 
 ### Milestone 2 — Điều khiển vòng đời
@@ -50,7 +52,7 @@
 | Priority queue | Cần `Ord`/`PartialOrd`; thay đổi `Queue` internals — làm sau khi FIFO ổn định |
 | Worker thread + `Arc<Mutex<Queue>>` | Che lấp bài học ownership; chỉ có nghĩa sau khi ownership đã chắc |
 | Persistence / serialization | Cần dependency ngoài — trái D7 hiện hành |
-| `Job` id / cancellation | **Chưa US nào cần tham chiếu job từ ngoài queue.** Đừng phát minh id trước khi có story đòi |
+| `Job` id / cancellation | Chưa US nào **cần** tham chiếu job từ ngoài queue. Nhưng từ US-2, giới hạn quan sát identity đã có bằng chứng (R7) ⇒ đây là ứng viên **xét trước US-3**, không phải phát minh id trước story |
 
 ---
 
@@ -58,10 +60,10 @@
 
 | # | Câu hỏi | Trạng thái | Ai chốt |
 |---|---|---|---|
-| QG-1 | Ai sở hữu định danh job? | **Chưa cần** — FIFO đủ cho US-2..US-5 | Người học, khi có US đòi |
+| QG-1 | Ai sở hữu định danh job? | ⚠️ **Xét lại trước US-3.** Phiên #1 ghi "chưa cần"; sau US-2 đã có **bằng chứng quan sát được**: bộ test không phân biệt được "job gốc" với "job dựng lại giống hệt" (risk R7; mutation testing xác nhận mutant dựng lại job **sống**) | Người học |
 | QG-2 | Validation tên job nằm ở đâu? | Deferred — `Job::new` infallible (D3/D4); nếu cần thì thuộc `Queue::enqueue` | Người học |
 | QG-3 | `jenkins`-style (queue điều khiển trạng thái) hay channel-style (job tự chạy)? | **US-5 sẽ tự trả lời** | Người học |
-| QG-4 | Khi nào tách `src/job.rs` / `src/queue.rs`? | Khi `lib.rs` > ~250 dòng, hoặc khi bắt đầu US-5 — không tách sớm | `lead` đề xuất, người học quyết |
+| QG-4 | Khi nào tách `src/job.rs` / `src/queue.rs`? | 🔴 **Ngưỡng đã bị vượt:** `lib.rs` = 565 dòng > ~250. Đề xuất tách làm **bước 0 của US-3** (thuần cơ học, không đổi hành vi) | `lead` đề xuất, người học quyết |
 
 ---
 
