@@ -36,6 +36,10 @@ impl Queue {
             Ok(())
         }
     }
+
+    pub fn dequeue(&mut self) -> Option<Job> {
+        self.jobs.pop_front()
+    }
 }
 
 #[cfg(test)]
@@ -402,5 +406,119 @@ mod queue_tests {
             empty, filled,
             "Debug must distinguish an empty queue from one holding a job"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // US-3 — dequeue returns jobs in FIFO order
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn dequeue_from_an_empty_queue_returns_none_without_changing_len() {
+        let mut queue = Queue::new(2);
+
+        assert!(queue.dequeue().is_none());
+        assert_eq!(queue.len(), 0);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn dequeue_returns_the_first_enqueued_job() {
+        let mut queue = Queue::new(2);
+        queue.enqueue(Job::new("a")).expect("first job fits");
+        queue.enqueue(Job::new("b")).expect("second job fits");
+
+        let job = queue.dequeue().expect("queue contains the first job");
+
+        assert_eq!(job.name(), "a");
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn dequeue_returns_the_second_job_then_queue_becomes_empty() {
+        let mut queue = Queue::new(2);
+        queue.enqueue(Job::new("a")).expect("first job fits");
+        queue.enqueue(Job::new("b")).expect("second job fits");
+        let _first = queue.dequeue().expect("queue contains the first job");
+
+        let second = queue.dequeue().expect("queue contains the second job");
+
+        assert_eq!(second.name(), "b");
+        assert_eq!(queue.len(), 0);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn dequeue_repeatedly_from_an_empty_queue_returns_none() {
+        let mut queue = Queue::new(1);
+        queue.enqueue(Job::new("only")).expect("job fits");
+        let _job = queue.dequeue().expect("queue contains the job");
+
+        assert!(queue.dequeue().is_none());
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn dequeue_returns_five_jobs_in_fifo_order() {
+        let mut queue = Queue::new(5);
+        for name in ["j1", "j2", "j3", "j4", "j5"] {
+            queue.enqueue(Job::new(name)).expect("queue has room");
+        }
+
+        for expected_name in ["j1", "j2", "j3", "j4", "j5"] {
+            let job = queue.dequeue().expect("a queued job is available");
+            assert_eq!(job.name(), expected_name);
+        }
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn dequeue_from_a_zero_capacity_queue_returns_none() {
+        let mut queue = Queue::new(0);
+
+        assert!(queue.dequeue().is_none());
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn dequeue_frees_a_slot_for_a_later_enqueue() {
+        let mut queue = Queue::new(1);
+        queue.enqueue(Job::new("first")).expect("only slot is free");
+
+        let removed = queue.dequeue().expect("queue contains the job");
+        assert_eq!(removed.name(), "first");
+        queue
+            .enqueue(Job::new("second"))
+            .expect("dequeue freed the slot");
+
+        assert_eq!(queue.len(), 1);
+        assert_eq!(
+            queue.dequeue().expect("second job was enqueued").name(),
+            "second"
+        );
+    }
+
+    #[test]
+    fn dequeue_preserves_unicode_name_and_pending_state() {
+        let mut queue = Queue::new(1);
+        let name = "báo cáo đêm — 🦀 tác vụ #7";
+        queue.enqueue(Job::new(name)).expect("job fits");
+
+        let job = queue.dequeue().expect("queue contains the job");
+
+        assert_eq!(job.name(), name);
+        assert_eq!(job.state(), JobState::Pending);
+    }
+
+    #[test]
+    fn enqueue_between_dequeues_preserves_fifo_order() {
+        let mut queue = Queue::new(3);
+        queue.enqueue(Job::new("a")).expect("first job fits");
+        queue.enqueue(Job::new("b")).expect("second job fits");
+        assert_eq!(queue.dequeue().expect("a is at the front").name(), "a");
+        queue.enqueue(Job::new("c")).expect("a slot was freed");
+
+        assert_eq!(queue.dequeue().expect("b is next").name(), "b");
+        assert_eq!(queue.dequeue().expect("c follows b").name(), "c");
+        assert!(queue.is_empty());
     }
 }
